@@ -1,0 +1,557 @@
+import AppKit
+import CoreMedia
+import ScreenCaptureKit
+import SwiftUI
+
+@main
+struct AmbiCaptureApp: App {
+    @NSApplicationDelegateAdaptor(AmbiApplicationDelegate.self) private var appDelegate
+    @StateObject private var model = CaptureModel()
+
+    var body: some Scene {
+        Window("Ambi Capture", id: "capture") {
+            ContentView(model: model)
+                .frame(minWidth: 590, minHeight: 540)
+                .onAppear { [model] in
+                    appDelegate.onQuit = { [weak model] in await model?.prepareToQuit() }
+                }
+        }
+        .defaultSize(width: 720, height: 620)
+
+        MenuBarExtra("Ambi Capture", systemImage: "display") {
+            LightingMenu(model: model)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+final class AmbiApplicationDelegate: NSObject, NSApplicationDelegate {
+    var onQuit: (@MainActor () async -> Void)?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let onQuit else { return .terminateNow }
+        Task { @MainActor in
+            await onQuit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard let app = notification.object as? NSApplication,
+              let url = Bundle.main.url(forResource: "AmbiDock", withExtension: "icns"),
+              let icon = NSImage(contentsOf: url) else { return }
+        app.applicationIconImage = icon
+
+        let tile = app.dockTile
+        let view = NSImageView(frame: NSRect(origin: .zero, size: tile.size))
+        view.image = icon
+        view.imageScaling = .scaleProportionallyUpOrDown
+        tile.contentView = view
+        tile.display()
+    }
+}
+
+@MainActor
+final class CaptureModel: ObservableObject {
+    struct DisplayOption: Identifiable {
+        let id: CGDirectDisplayID
+        let key: String
+        let screen: NSScreen
+
+        var edges: [EdgeID] { MonitorEdge.allCases.map { EdgeID(monitor: key, edge: $0) } }
+    }
+
+    @Published private(set) var running = false
+    @Published private(set) var busy = false
+    @Published private(set) var message = ""
+    @Published private(set) var needsScreenPermission = false
+    @Published private(set) var pendingSettings = false
+    @Published private(set) var receivers: [String] = []
+    @Published private(set) var automaticTarget: String?
+    @Published private(set) var displays: [DisplayOption] = []
+    @Published private(set) var settings = StripSettings()
+    @Published private(set) var stripLength = 64
+    @Published private(set) var allocations: [EdgeID: EdgeAllocation] = [:]
+    let preview = EdgePreviewColors()
+    @Published var showOutlines = false { didSet { updateOutlines() } }
+    var colorSettings: ColorSettings { settings.color ?? ColorSettings() }
+    @Published private(set) var lighting = true
+    @Published var addressInput = UserDefaults.standard.string(forKey: "espTarget") ?? ""
+    @Published private(set) var target = UserDefaults.standard.string(forKey: "espTarget") ?? ""
+
+    var manualAddress: String { target.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var address: String { manualAddress.isEmpty ? (automaticTarget ?? "") : manualAddress }
+    var edgeOrder: [EdgeID] { settings.enabledOrder(connectedEdges) }
+    var connectedToBoard: Bool { layout != nil }
+    @Published private(set) var hasManualBoardLayout = false
+    var firstEdge: EdgeID? { edgeOrder.first }
+
+    private var connectedEdges: [EdgeID] { displays.flatMap(\.edges) }
+    private var settingsKey: String { "stripEdges.\(address)" }
+    private var zoneIDs: [UInt16] = Array(0..<64)
+    private var layout: ESPLayout?
+    private var appliedSettings = StripSettings()
+    private var settingsTimer: Task<Void, Never>?
+    private var needsApply = false
+    private var topologyChanged = false
+    private var endpoint: UDPEndpoint?
+    private var espOutput: ESPOutput?
+    private var streams: [CGDirectDisplayID: (stream: SCStream, output: CaptureOutput)] = [:]
+    private var activeAreas: [EdgeAllocation]?
+    private var outlines: [EdgeID: NSPanel] = [:]
+    private var generations: [CGDirectDisplayID: UUID] = [:]
+    private var requestedScreenPermission = false
+    private var loadedSettings = false
+
+    func refresh() {
+        if !loadedSettings { restoreSettings() }
+        displays = NSScreen.screens.compactMap { screen -> DisplayOption? in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
+                as? NSNumber else { return nil }
+            let id = number.uint32Value
+            let key = CGDisplayCreateUUIDFromDisplayID(id).map {
+                CFUUIDCreateString(nil, $0.takeRetainedValue()) as String
+            } ?? String(id)
+            return DisplayOption(id: id, key: key, screen: screen)
+        }.sorted {
+            ($0.screen.frame.minX, -$0.screen.frame.maxY, $0.id) <
+                ($1.screen.frame.minX, -$1.screen.frame.maxY, $1.id)
+        }
+        rebuildPreview()
+    }
+
+    func setAddress(_ value: String) {
+        guard !busy, !running, value != target || automaticTarget != nil else { return }
+        saveSettings()
+        target = value
+        UserDefaults.standard.set(value, forKey: "espTarget")
+        automaticTarget = nil
+        setLayout(nil)
+        restoreSettings()
+        message = ""
+    }
+
+    func discoverReceivers() async {
+        while !Task.isCancelled && manualAddress.isEmpty {
+            if !busy && !running && automaticTarget == nil {
+                do {
+                    let found = try await ESPClient.discover()
+                    guard !Task.isCancelled, manualAddress.isEmpty else { return }
+                    if !busy && !running && automaticTarget == nil {
+                        receivers = found
+                        if found.count == 1 { await connect(to: found[0]) }
+                    }
+                } catch {
+                    if !Task.isCancelled && manualAddress.isEmpty { message = error.localizedDescription }
+                }
+            }
+            try? await Task.sleep(for: .seconds(3))
+        }
+    }
+
+    func connect(to receiver: String) async {
+        guard !busy, !running, manualAddress.isEmpty else { return }
+        saveSettings()
+        automaticTarget = receiver
+        restoreSettings()
+        await loadLayout()
+        if layout == nil {
+            automaticTarget = nil
+            restoreSettings()
+        } else if lighting {
+            await toggleCapture(requestPermission: false)
+        }
+    }
+
+    func loadLayout() async {
+        guard !busy, !address.isEmpty else { return }
+        busy = true
+        defer { finishOperation() }
+        let resume = running
+        if resume { await stop() }
+        if await fetchLayout(), resume {
+            await start(requestPermission: false)
+        }
+    }
+
+    private func fetchLayout() async -> Bool {
+        message = ""
+        do {
+            let (layout, endpoint) = try await ESPClient.fetchLayout(target: address)
+            self.endpoint = endpoint
+            setLayout(layout)
+            return true
+        } catch {
+            setLayout(nil)
+            message = error.localizedDescription
+            return false
+        }
+    }
+
+    private func setLayout(_ layout: ESPLayout?) {
+        self.layout = layout
+        hasManualBoardLayout = layout.map { !$0.matchesAutomaticLayout } ?? false
+        if layout == nil { endpoint = nil }
+        zoneIDs = layout?.zoneIDs ?? Array(0..<64)
+        stripLength = zoneIDs.count
+        rebuildPreview()
+    }
+
+    func editEdge(_ id: EdgeID, change: (inout EdgeSettings) -> Void) {
+        let previous = settings[id]
+        var edge = previous
+        change(&edge)
+        guard edge != previous else { return }
+        var draft = settings
+        draft[id] = edge
+        edit(draft)
+    }
+
+    func moveEdge(_ id: EdgeID, to position: Int) {
+        var draft = settings
+        draft.moveEnabledEdge(id, to: position, connected: connectedEdges)
+        edit(draft)
+    }
+
+    func setRange(first: Int? = nil, last: Int? = nil) {
+        guard stripLength > 0 else { return }
+        var draft = settings
+        if let first { draft.first = min(stripLength, max(1, first)) }
+        if let last { draft.last = min(stripLength, max(1, last)) }
+        edit(draft)
+    }
+
+    var firstPosition: Int { min(max(1, stripLength), settings.first) }
+    var lastPosition: Int { min(max(1, stripLength), settings.last ?? stripLength) }
+
+    func editColor(_ change: (inout ColorSettings) -> Void) {
+        let previous = colorSettings
+        var color = previous
+        change(&color)
+        guard color != previous else { return }
+        var draft = settings
+        draft.color = color
+        edit(draft)
+    }
+
+    private func edit(_ draft: StripSettings) {
+        guard draft != settings else { return }
+        let layoutChanged = draft.first != settings.first || draft.last != settings.last ||
+            draft.edges != settings.edges || draft.order != settings.order
+        settings = draft
+        if layoutChanged { rebuildPreview() }
+        // The deadline belongs to the first edit. Continuous dragging cannot postpone it.
+        guard settingsTimer == nil else { return }
+        pendingSettings = true
+        settingsTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, let self else { return }
+            self.settingsTimer = nil
+            self.pendingSettings = false
+            self.saveSettings()
+            self.appliedSettings = self.settings
+            self.updateLighting()
+            self.needsApply = true
+            self.reconcile()
+        }
+    }
+
+    private func saveSettings() {
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: settingsKey)
+        }
+    }
+
+    private func restoreSettings() {
+        loadedSettings = true
+        settingsTimer?.cancel()
+        settingsTimer = nil
+        pendingSettings = false
+        needsApply = false
+        if let data = UserDefaults.standard.data(forKey: settingsKey),
+           let saved = try? JSONDecoder().decode(StripSettings.self, from: data) {
+            settings = saved
+        } else {
+            settings = StripSettings()
+        }
+        appliedSettings = settings
+        rebuildPreview()
+    }
+
+    private func rebuildPreview() {
+        let zones = settings.allocations(zones: zoneIDs, connected: connectedEdges)
+        allocations = Dictionary(uniqueKeysWithValues: zones.map { ($0.id, $0) })
+        updateOutlines()
+    }
+
+    func setLighting(_ enabled: Bool) async {
+        lighting = enabled
+        updateLighting()
+        if enabled && !running { await toggleCapture() }
+    }
+
+    private func updateLighting() {
+        let color = appliedSettings.color ?? ColorSettings()
+        espOutput?.setLighting(enabled: lighting, settings: color)
+        preview.setLighting(enabled: lighting, settings: color)
+    }
+
+    func toggleCapture(requestPermission: Bool = true) async {
+        guard !busy else { return }
+        busy = true
+        defer { finishOperation() }
+
+        if running {
+            await stop()
+            message = ""
+        } else {
+            if !address.isEmpty && layout == nil, !(await fetchLayout()) { return }
+            await start(requestPermission: requestPermission)
+        }
+    }
+
+    private func start(requestPermission: Bool) async {
+        guard !displays.isEmpty else {
+            message = "Подключите монитор."
+            return
+        }
+        message = ""
+        running = true
+        await applyCapture(requestPermission: requestPermission)
+    }
+
+    private func applyCapture(requestPermission: Bool) async {
+        let areas = appliedSettings.allocations(zones: zoneIDs, connected: connectedEdges)
+        guard areas != activeAreas else { return }
+        if !areas.isEmpty {
+            if !CGPreflightScreenCaptureAccess(), requestPermission && !requestedScreenPermission {
+                requestedScreenPermission = true
+                _ = CGRequestScreenCaptureAccess()
+            }
+            needsScreenPermission = !CGPreflightScreenCaptureAccess()
+            guard !needsScreenPermission else {
+                await stop()
+                message = "Разрешите Ambi Capture запись экрана в Системных настройках."
+                return
+            }
+        }
+
+        do {
+            if espOutput == nil, let layout, let endpoint {
+                espOutput = try ESPOutput(endpoint: endpoint, revision: layout.revision)
+            }
+            updateLighting()
+
+            let previous = Dictionary(grouping: activeAreas ?? [], by: \.id.monitor)
+            let current = Dictionary(grouping: areas, by: \.id.monitor)
+            let unchanged = Set(displays.compactMap { option -> CGDirectDisplayID? in
+                guard streams[option.id] != nil, previous[option.key] == current[option.key]
+                else { return nil }
+                return option.id
+            })
+            var nextGenerations = generations.filter { unchanged.contains($0.key) }
+            let starting = displays.filter { current[$0.key] != nil && !unchanged.contains($0.id) }
+            for display in starting { nextGenerations[display.id] = UUID() }
+            generations = nextGenerations
+
+            let used = Set(areas.flatMap { $0.areas.map(\.id) })
+            espOutput?.applyLayout(generations: nextGenerations, inactive: zoneIDs.filter { !used.contains($0) })
+            await stopStreams(except: unchanged)
+            let kept = displays.filter { unchanged.contains($0.id) }
+                .flatMap { current[$0.key] ?? [] }.flatMap { $0.areas.map(\.id) }
+            preview.retain(Set(kept))
+            activeAreas = areas
+            if !starting.isEmpty { try await startStreams(starting, areas: current) }
+            if !message.isEmpty { await stop() }
+        } catch {
+            await stop()
+            message = error.localizedDescription
+        }
+    }
+
+    private func startStreams(_ starting: [DisplayOption],
+                              areas: [String: [EdgeAllocation]]) async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(
+            false, onScreenWindowsOnly: true
+        )
+        let ownApp = content.applications.filter {
+            $0.processID == ProcessInfo.processInfo.processIdentifier
+        }
+        for option in starting {
+            guard let monitorAreas = areas[option.key], let generation = generations[option.id]
+            else { continue }
+            guard let display = content.displays.first(where: { $0.displayID == option.id }) else {
+                throw NSError(domain: "Ambi.Capture", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Монитор «\(option.screen.localizedName)» недоступен для захвата."
+                ])
+            }
+
+            let filter = SCContentFilter(
+                display: display, excludingApplications: ownApp, exceptingWindows: []
+            )
+            let config = SCStreamConfiguration()
+            let nativeWidth = max(1, CGDisplayPixelsWide(option.id))
+            let nativeHeight = max(1, CGDisplayPixelsHigh(option.id))
+            let longestEdge = max(nativeWidth, nativeHeight)
+            // Keep at least a few source pixels per zone along a crowded edge.
+            let mostZones = monitorAreas.map { $0.areas.count }.max() ?? 1
+            let limit = min(1920, max(960, mostZones * 8))
+            let scale = min(1.0, Double(limit) / Double(longestEdge))
+            config.width = max(1, Int((Double(nativeWidth) * scale).rounded()))
+            config.height = max(1, Int((Double(nativeHeight) * scale).rounded()))
+            config.scalesToFit = true
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = CGColorSpace.sRGB
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 20)
+            config.queueDepth = 3
+            config.showsCursor = false
+
+            let id = display.displayID
+            let espOutput = espOutput
+            let output = CaptureOutput(areas: monitorAreas) { [weak self] colors, updatePreview in
+                espOutput?.submit(colors, display: id, generation: generation)
+                if updatePreview {
+                    Task { @MainActor in
+                        guard let self, self.generations[id] == generation else { return }
+                        self.preview.update(colors)
+                    }
+                }
+            } onError: { [weak self] error in
+                Task { @MainActor in
+                    guard let self, self.generations[id] == generation else { return }
+                    await self.captureFailed(error)
+                }
+            }
+
+            let stream = SCStream(filter: filter, configuration: config, delegate: output)
+            try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
+            try await stream.startCapture()
+            streams[id] = (stream, output)
+        }
+    }
+
+    func displaysChanged() {
+        topologyChanged = true
+        reconcile()
+    }
+
+    private func reconcile() {
+        guard !busy, topologyChanged || needsApply else { return }
+        if topologyChanged {
+            topologyChanged = false
+            refresh()
+            activeAreas = nil
+        }
+        needsApply = false
+        guard running else { return }
+        busy = true
+        Task {
+            await applyCapture(requestPermission: false)
+            finishOperation()
+        }
+    }
+
+    private func finishOperation() {
+        busy = false
+        reconcile()
+    }
+
+    private func captureFailed(_ error: String) async {
+        message = error
+        guard !busy else { return }
+        busy = true
+        await stop()
+        finishOperation()
+    }
+
+    private func stopStreams(except retained: Set<CGDirectDisplayID> = []) async {
+        for id in Array(streams.keys) where !retained.contains(id) {
+            if let capture = streams.removeValue(forKey: id) {
+                try? await capture.stream.stopCapture()
+            }
+        }
+    }
+
+    func prepareToQuit() async {
+        if pendingSettings { saveSettings() }
+        await espOutput?.stop()
+    }
+
+    private func stop() async {
+        generations.removeAll()
+        await stopStreams()
+        await espOutput?.stop()
+        espOutput = nil
+        activeAreas = nil
+        preview.retain([])
+        running = false
+    }
+
+    private func updateOutlines() {
+        let visible = showOutlines ? connectedEdges : []
+        let ids = Set(visible)
+        for id in Array(outlines.keys) where !ids.contains(id) {
+            outlines.removeValue(forKey: id)?.orderOut(nil)
+        }
+
+        guard showOutlines else { return }
+        for display in displays {
+            let screen = display.screen.frame
+            for id in display.edges {
+                let edge = settings[id]
+                let rect = id.edge.rect(depth: edge.depth)
+                let frame = CGRect(x: screen.minX + rect.minX * screen.width,
+                                   y: screen.maxY - rect.maxY * screen.height,
+                                   width: rect.width * screen.width, height: rect.height * screen.height)
+                let panel: NSPanel
+                if let existing = outlines[id] {
+                    panel = existing
+                } else {
+                    panel = NSPanel(contentRect: frame,
+                                    styleMask: [.borderless, .nonactivatingPanel],
+                                    backing: .buffered, defer: false)
+                    panel.isOpaque = false
+                    panel.backgroundColor = .clear
+                    panel.hasShadow = false
+                    panel.hidesOnDeactivate = false
+                    panel.ignoresMouseEvents = true
+                    panel.level = .floating
+                    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+                    panel.contentView?.wantsLayer = true
+                    outlines[id] = panel
+                }
+                panel.contentView?.layer?.borderWidth = edge.enabled ? 2 : 1
+                panel.contentView?.layer?.borderColor = (edge.enabled ? NSColor.systemCyan : .gray)
+                    .withAlphaComponent(edge.enabled ? 0.9 : 0.5).cgColor
+                if panel.frame != frame { panel.setFrame(frame, display: true) }
+                if !panel.isVisible { panel.orderFrontRegardless() }
+            }
+        }
+    }
+}
+
+@MainActor
+final class EdgePreviewColors: ObservableObject {
+    @Published private(set) var colors: [UInt16: ZoneReading] = [:]
+    @Published private(set) var enabled = true
+    @Published private(set) var settings = ColorSettings()
+    @Published var inspected: UInt16?
+
+    func update(_ values: [ZoneColor]) {
+        guard values.contains(where: { colors[$0.zone] != $0.reading }) else { return }
+        var updated = colors
+        for value in values { updated[value.zone] = value.reading }
+        colors = updated
+    }
+
+    func setLighting(enabled: Bool, settings: ColorSettings) {
+        if self.enabled != enabled { self.enabled = enabled }
+        if self.settings != settings { self.settings = settings }
+    }
+
+    func retain(_ zones: Set<UInt16>) {
+        let retained = colors.filter { zones.contains($0.key) }
+        if retained != colors { colors = retained }
+    }
+}

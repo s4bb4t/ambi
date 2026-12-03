@@ -29,6 +29,14 @@ go.work.sum
 # env file
 .env
 
+mac/.build/
+mac/build/
+mac/.swiftpm/
+
 # Editor/IDE
-# .idea/
-# .vscode/
+.idea/
+.vscode/
+
+*.bin
+.DS_Store
+/ambi
