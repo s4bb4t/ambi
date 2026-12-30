@@ -4,5 +4,6 @@ import PackageDescription
 let package = Package(
     name: "AmbiCapture",
     platforms: [.macOS(.v14)],
-    targets: [.executableTarget(name: "AmbiCapture")]
+    targets: [.executableTarget(name: "AmbiCapture"),
+              .testTarget(name: "AmbiCaptureTests", dependencies: ["AmbiCapture"])]
 )

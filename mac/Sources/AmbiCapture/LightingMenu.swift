@@ -10,30 +10,30 @@ struct LightingMenu: View {
             Label("Ambi Capture", systemImage: "lightstrip")
                 .font(.headline)
             Toggle("Подсветка", isOn: Binding(
-                get: { model.running && model.lighting },
-                set: { enabled in Task { await model.setLighting(enabled) } }
+                get: { model.running },
+                set: { enabled in Task { if model.running != enabled { await model.toggleCapture() } } }
             ))
             .toggleStyle(.switch)
             .disabled(model.busy)
 
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Label("Яркость", systemImage: "sun.max")
-                    Spacer()
-                    Text("\(model.colorSettings.brightness)%").monospacedDigit()
-                }
+            HStack {
                 Slider(value: Binding(
                     get: { Double(model.colorSettings.brightness) },
                     set: { value in model.editColor { $0.brightness = Int(value) } }
                 ), in: 0...100, step: 1) {
-                    Text("Яркость")
+                    Label("Яркость", systemImage: "sun.max").labelStyle(.iconOnly)
                 }
-                .labelsHidden()
+                Text("\(model.colorSettings.brightness)%").monospacedDigit()
             }
 
             Divider()
             Button("Открыть настройки Ambi") {
+                #if HOMENET
+                CaptureNavigation.shared.selected = true
+                openWindow(id: "home")
+                #else
                 openWindow(id: "capture")
+                #endif
                 NSApp.activate()
             }
         }

@@ -3,78 +3,92 @@ import os
 
 // One socket and serial queue for the current board revision.
 final class ESPOutput: @unchecked Sendable {
-    private struct Frame {
-        let generation: UUID
-        let colors: [ZoneColor]
-    }
+    private var socket: UDPSocket
+    private var sendFailed = false
+    // Queue-confined. A nil reading denotes an inactive (black) zone.
+    private final class Zone {
+        let offset: Int
+        let prefix: String
+        var reading: ZoneReading?
+        var color: RGB?
+        var repeatAt: ContinuousClock.Instant?
 
-    private let socket: UDPSocket
+        init(id: UInt16, revision: UInt32, index: Int) {
+            offset = 8 + index * 3
+            prefix = #"{"v":1,"type":"zone.color","revision":\#(revision),"zone":\#(id),"r":"#
+        }
+    }
+    // AMB2 uses layout order, independent of zone IDs or callback ordering.
+    private var packet: [UInt8] = []
+    private var dirty = false
+    private var scheduled = false
+    private var nextFrame = DispatchTime.now()
+    private var heartbeat = ContinuousClock.now
+    private let zones: [UInt16: Zone]
     private let endpoint: UDPEndpoint
-    private let revision: UInt32
     private let queue = DispatchQueue(label: "ambi.esp.output", qos: .userInitiated)
-    private let mailbox = OSAllocatedUnfairLock(initialState: (
-        generations: [UInt32: UUID](), pending: [UInt32: Frame]()
-    ))
-    private let ready: DispatchSourceUserDataAdd
+    private let pending = OSAllocatedUnfairLock(initialState: [UUID: [ZoneColor]]())
     private let refresh: DispatchSourceTimer
     private var generations: [UInt32: UUID] = [:]
-    private var latest: [UInt16: ZoneReading] = [:]
-    private var inactive: Set<UInt16> = []
-    private var sent: [UInt16: RGB] = [:]
     private var correction = ColorCorrection(ColorSettings())
-    private var enabled = true
     private var closed = false
 
-    init(endpoint: UDPEndpoint, revision: UInt32) throws {
+    init(endpoint: UDPEndpoint, revision: UInt32, zones: [UInt16], frameRGB: Bool = false) throws {
         socket = try UDPSocket()
         self.endpoint = endpoint
-        self.revision = revision
-        ready = DispatchSource.makeUserDataAddSource(queue: queue)
+        self.zones = Dictionary(uniqueKeysWithValues: zones.enumerated().map {
+            ($0.element, Zone(id: $0.element, revision: revision, index: $0.offset))
+        })
+        if frameRGB {
+            packet = Array("AMB2".utf8) + withUnsafeBytes(of: revision.bigEndian) { Array($0) }
+            packet += Array(repeating: 0, count: zones.count * 3)
+        }
         refresh = DispatchSource.makeTimerSource(queue: queue)
-        ready.setEventHandler { [weak self] in self?.drain() }
-        refresh.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(50))
+        refresh.schedule(deadline: .now() + 1, repeating: .milliseconds(250), leeway: .milliseconds(20))
         refresh.setEventHandler { [weak self] in self?.resend() }
-        ready.activate()
         refresh.activate()
     }
 
     deinit {
-        ready.cancel()
         refresh.cancel()
     }
 
     func submit(_ colors: [ZoneColor], display: UInt32, generation: UUID) {
-        let accepted = mailbox.withLock { state in
-            guard state.generations[display] == generation else { return false }
-            state.pending[display] = Frame(generation: generation, colors: colors)
-            return true
+        // A queued task consumes only its own stream's newest frame.
+        guard pending.withLock({ $0.updateValue(colors, forKey: generation) == nil }) else { return }
+        queue.async { [self] in
+            guard let frame = pending.withLock({ $0.removeValue(forKey: generation) }),
+                  !closed, generations[display] == generation else { return }
+            for sample in frame {
+                guard let zone = zones[sample.zone], zone.reading != sample.reading else { continue }
+                zone.reading = sample.reading
+                update(zone, raw: sample.reading)
+            }
+            flush()
         }
-        if accepted { ready.add(data: 1) }
     }
 
     func applyLayout(generations: [UInt32: UUID], inactive: [UInt16]) {
-        // Update the queue before accepting frames from the incoming streams.
         queue.async {
             guard !self.closed else { return }
             self.generations = generations
-            self.inactive = Set(inactive)
-            for zone in inactive {
-                self.latest.removeValue(forKey: zone)
+            for id in inactive {
+                guard let zone = self.zones[id] else { continue }
+                zone.reading = nil
                 self.send(zone, color: .black)
             }
-        }
-        mailbox.withLock { state in
-            state.generations = generations
-            state.pending = state.pending.filter { generations[$0.key] == $0.value.generation }
+            self.flush()
         }
     }
 
-    func setLighting(enabled: Bool, settings: ColorSettings) {
+    func setCorrection(_ correction: ColorCorrection) {
         queue.async {
             guard !self.closed else { return }
-            self.enabled = enabled
-            self.correction = ColorCorrection(settings)
-            for (zone, raw) in self.latest { self.update(zone, raw: raw) }
+            self.correction = correction
+            for zone in self.zones.values {
+                if let raw = zone.reading { self.update(zone, raw: raw) }
+            }
+            self.flush()
         }
     }
 
@@ -84,43 +98,82 @@ final class ESPOutput: @unchecked Sendable {
                 if !self.closed {
                     self.closed = true
                     self.refresh.cancel()
-                    self.ready.cancel()
-                    for zone in self.latest.keys { self.send(zone, color: .black) }
-                    for zone in self.inactive { self.send(zone, color: .black) }
+                    // UDP has no acknowledgement. Space the passes on our private
+                    // queue, and finish before a replacement output can start.
+                    for pass in 0..<3 {
+                        if pass > 0 { Thread.sleep(forTimeInterval: 0.035) }
+                        self.recoverSocketIfNeeded()
+                        for zone in self.zones.values { self.send(zone, color: .black) }
+                        if !self.packet.isEmpty { self.transmitFrame() }
+                    }
                 }
                 continuation.resume()
             }
         }
     }
 
-    private func drain() {
-        let frames = mailbox.withLock { state in
-            let frames = state.pending
-            state.pending.removeAll()
-            return frames
-        }
-        guard !closed else { return }
-        for (display, frame) in frames where generations[display] == frame.generation {
-            for sample in frame.colors where latest[sample.zone] != sample.reading {
-                latest[sample.zone] = sample.reading
-                update(sample.zone, raw: sample.reading)
-            }
-        }
+    // Bound retries to the refresh cadence even when an entire frame fails.
+    private func recoverSocketIfNeeded() {
+        guard sendFailed, let replacement = try? UDPSocket() else { return }
+        socket = replacement
+        sendFailed = false
     }
 
     private func resend() {
         guard !closed else { return }
-        for (zone, raw) in latest { send(zone, color: enabled ? correction.apply(raw) : .black) }
-        for zone in inactive { send(zone, color: .black) }
+        recoverSocketIfNeeded()
+        let now = ContinuousClock.now
+        if !packet.isEmpty {
+            if now >= heartbeat || dirty { transmitFrame() }
+            return
+        }
+        for zone in zones.values {
+            guard let color = zone.color, zone.repeatAt.map({ $0 <= now }) ?? true else { continue }
+            send(zone, color: color)
+        }
     }
 
-    private func update(_ zone: UInt16, raw: ZoneReading) {
-        let color = enabled ? correction.apply(raw) : .black
-        if sent[zone] != color { send(zone, color: color) }
+    private func update(_ zone: Zone, raw: ZoneReading) {
+        let color = correction.apply(raw)
+        if zone.color != color { send(zone, color: color) }
     }
 
-    private func send(_ zone: UInt16, color: RGB) {
-        let message = #"{"v":1,"type":"zone.color","revision":\#(revision),"zone":\#(zone),"r":\#(color.r),"g":\#(color.g),"b":\#(color.b)}"#
-        if socket.send(message, to: endpoint) { sent[zone] = color }
+    // Coalesce multiple displays without waiting for a static screen to emit a sample.
+    private func flush() {
+        guard dirty, !scheduled, !closed else { return }
+        if DispatchTime.now() >= nextFrame {
+            transmitFrame()
+        } else {
+            scheduled = true
+            queue.asyncAfter(deadline: nextFrame) { [weak self] in
+                self?.scheduled = false
+                self?.flush()
+            }
+        }
+    }
+
+    private func transmitFrame() {
+        dirty = !packet.withUnsafeBufferPointer { socket.send($0, to: endpoint) }
+        sendFailed = sendFailed || dirty
+        nextFrame = .now() + .nanoseconds(16_666_667)
+        heartbeat = .now + .seconds(1)
+    }
+
+    private func send(_ zone: Zone, color: RGB) {
+        zone.color = color
+        if !packet.isEmpty {
+            packet[zone.offset] = color.r
+            packet[zone.offset + 1] = color.g
+            packet[zone.offset + 2] = color.b
+            dirty = true
+            return
+        }
+        let message = zone.prefix + #"\#(color.r),"g":\#(color.g),"b":\#(color.b)}"#
+        if socket.send(message, to: endpoint) {
+            zone.repeatAt = .now + .seconds(1)
+        } else {
+            zone.repeatAt = nil
+            sendFailed = true
+        }
     }
 }

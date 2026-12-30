@@ -9,6 +9,7 @@ private struct LayoutPage: Decodable {
     let offset: Int
     let total: Int
     let zones: [ESPZone]
+    let frameRGB: Bool?
 
     func matches(_ request: UInt32, offset: Int) -> Bool {
         v == 1 && type == "layout" && requestId == request && self.offset == offset
@@ -58,7 +59,7 @@ enum ESPClient {
         }.value
     }
 
-    static func fetchLayout(target: String) async throws -> (ESPLayout, UDPEndpoint) {
+    static func fetchLayout(target: String, current: ESPLayout? = nil) async throws -> (ESPLayout, UDPEndpoint) {
         try await Task.detached(priority: .utility) {
             let endpoint = try UDPEndpoint(target)
             let socket = try UDPSocket()
@@ -70,6 +71,7 @@ enum ESPClient {
                 var seen: Set<UInt16> = []
                 var total = 0
                 var revision: UInt32 = 0
+                var binary = false
                 repeat {
                     requestID &+= 1
                     let offset = zones.count
@@ -90,6 +92,10 @@ enum ESPClient {
                     if offset == 0 {
                         total = page.total
                         revision = page.revision
+                        binary = page.frameRGB == true && (1...150).contains(total)
+                        if let current, current.frameRGB == binary, current.revision == revision, current.zones.count == total {
+                            return (current, endpoint)
+                        }
                     } else if total != page.total || revision != page.revision {
                         break
                     }
@@ -99,7 +105,7 @@ enum ESPClient {
                           page.zones.allSatisfy({ $0.valid && seen.insert($0.zone).inserted })
                     else { throw ESPError.layout }
                     zones.append(contentsOf: page.zones)
-                    if zones.count == total { return (ESPLayout(revision: revision, zones: zones), endpoint) }
+                    if zones.count == total { return (ESPLayout(revision: revision, zones: zones, frameRGB: binary), endpoint) }
                 } while ContinuousClock.now < deadline
             }
             throw ESPError.changed
@@ -182,18 +188,20 @@ final class UDPSocket {
 
     @discardableResult
     func send(_ message: String, to endpoint: UDPEndpoint) -> Bool {
+        var message = message
+        return message.withUTF8 { send($0, to: endpoint) }
+    }
+
+    func send(_ bytes: UnsafeBufferPointer<UInt8>, to endpoint: UDPEndpoint) -> Bool {
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = endpoint.port.bigEndian
         address.sin_addr.s_addr = endpoint.ip
-        var message = message
-        return message.withUTF8 { bytes in
-            withUnsafePointer(to: &address) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    sendto(fd, bytes.baseAddress, bytes.count, MSG_DONTWAIT, $0,
-                           socklen_t(MemoryLayout<sockaddr_in>.size)) == bytes.count
-                }
+        return withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                sendto(fd, bytes.baseAddress, bytes.count, MSG_DONTWAIT, $0,
+                       socklen_t(MemoryLayout<sockaddr_in>.size)) == bytes.count
             }
         }
     }

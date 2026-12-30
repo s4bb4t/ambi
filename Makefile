@@ -29,3 +29,11 @@ mac-install-built:
 	mkdir -p "$(MAC_INSTALL_DIR)"
 	rsync -a --delete "$(MAC_APP)/" "$(MAC_INSTALL_DIR)/AmbiCapture.app/"
 	codesign --verify --deep --strict "$(MAC_INSTALL_DIR)/AmbiCapture.app"
+
+.PHONY: home-app home-install
+home-app:
+	MAC_SIGN_IDENTITY="$(MAC_SIGN_IDENTITY)" sh mac/build-home.sh
+
+home-install: home-app
+	ditto mac/.build/combined/homeNET.app "$(MAC_INSTALL_DIR)/homeNET.app"
+	codesign --verify --deep --strict "$(MAC_INSTALL_DIR)/homeNET.app"

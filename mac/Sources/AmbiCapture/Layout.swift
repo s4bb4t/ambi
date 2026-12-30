@@ -3,6 +3,7 @@ import Foundation
 struct ESPLayout: Sendable {
     let revision: UInt32
     let zones: [ESPZone]
+    let frameRGB: Bool
 
     var zoneIDs: [UInt16] { zones.map(\.zone) }
 

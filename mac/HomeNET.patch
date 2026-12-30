@@ -1,0 +1,142 @@
+--- HomeNETApp.swift
++++ HomeNETApp.swift
+@@ -1,14 +1,37 @@
+ import SwiftUI
++
++@MainActor @Observable final class CaptureNavigation {
++    static let shared = CaptureNavigation()
++    var selected = false
++}
+ 
+ @main
+ struct HomeNETApp: App {
++    @NSApplicationDelegateAdaptor(AmbiApplicationDelegate.self) private var delegate
++    @StateObject private var capture: CaptureModel = {
++        let defaults = UserDefaults.standard
++        let legacy = defaults.persistentDomain(forName: "io.github.s4bb4t.AmbiCapture") ?? [:]
++        for (key, value) in legacy where key == "espTarget" || key.hasPrefix("stripEdges.") {
++            if defaults.object(forKey: key) == nil { defaults.set(value, forKey: key) }
++        }
++        return CaptureModel()
++    }()
++
+     var body: some Scene {
+         #if os(macOS)
+         Window("homeNET", id: "home") {
+-            HomeView()
+-                .frame(minWidth: 680, minHeight: 480)
++            HomeView(capture: capture)
++                .onAppear { [capture] in
++                    delegate.onQuit = { [weak capture] in await capture?.prepareToQuit() }
++                    capture.activate()
++                }
++                .frame(minWidth: 860, minHeight: 560)
+         }
+         .defaultSize(width: 1080, height: 760)
++        MenuBarExtra("Ambi Capture", systemImage: "display") {
++            LightingMenu(model: capture)
++        }
++        .menuBarExtraStyle(.window)
+         #else
+         WindowGroup { HomeView() }
+         #endif
+@@ -16,6 +39,8 @@
+ }
+ 
+ private struct HomeView: View {
++    let capture: CaptureModel
++    private let navigation = CaptureNavigation.shared
+     @Environment(\.scenePhase) private var scenePhase
+     @State private var homeNET = HomeNETSession()
+     @State private var showSettings = false
+@@ -26,7 +51,13 @@
+ 
+     var body: some View {
+         NavigationSplitView(columnVisibility: $columnVisibility) {
+-            List(selection: $homeNET.selection) {
++            List(selection: Binding<Data?>(
++                get: { navigation.selected ? nil : homeNET.selection },
++                set: { value in
++                    if value != nil { navigation.selected = false }
++                    homeNET.selection = value
++                }
++            )) {
+                 Section("Каталог") {
+                     ForEach(homeNET.nodes) { node in
+                         NavigationLink(value: node.id) { NodeRow(node: node) }
+@@ -35,6 +66,17 @@
+             }
+             .overlay {
+                 if homeNET.nodes.isEmpty { emptyDetail }
++            }
++            .safeAreaInset(edge: .top) {
++                Button { navigation.selected = true } label: {
++                    Label("Ambi Capture", systemImage: "display")
++                        .frame(maxWidth: .infinity, alignment: .leading)
++                        .padding(10)
++                        .background(navigation.selected ? Color.accentColor.opacity(0.2) : .clear,
++                                    in: RoundedRectangle(cornerRadius: 10))
++                }
++                .buttonStyle(.plain)
++                .padding(.horizontal, 10)
+             }
+             .navigationTitle("homeNET")
+             .navigationSplitViewColumnWidth(min: 205, ideal: 235, max: 300)
+@@ -49,13 +91,19 @@
+             }
+             .toolbar { settingsButton }
+         } detail: {
+-            if let node = homeNET.nodes.first(where: { $0.id == homeNET.selection }) {
++            if navigation.selected {
++                ContentView(model: capture)
++                    .navigationTitle("Ambi Capture")
++            } else if let node = homeNET.nodes.first(where: { $0.id == homeNET.selection }) {
+                 NodeView(node: node, homeNET: homeNET)
+                     .id(node.view.entry.manifestHash.hex + node.id.hex)
+             } else {
+                 ContentUnavailableView("Выбери Ноду", systemImage: "lightbulb")
+                     .toolbar { settingsButton }
+             }
++        }
++        .onChange(of: navigation.selected) {
++            if navigation.selected { homeNET.selection = nil }
+         }
+         .sheet(isPresented: $showSettings) {
+             ConnectionView(address: $gatewayAddress, proxy: $useWebClient, console: $developerConsole)
+--- LampOverview.swift
++++ LampOverview.swift
+@@ -66,6 +66,14 @@
+                 .buttonStyle(.glass)
+                 .labelStyle(.iconOnly)
+                 .accessibilityValue(lamp.transition == 100 ? "Включён" : "Выключен")
++                if lamp.transitionField?.bounds?.contains(0) == true {
++                    Button("Мгновенно", systemImage: lamp.transition == 0 ? "bolt.fill" : "bolt") {
++                        send(NodeCommand(monitor.id, [nil, nil, .int(3), .int(0)]))
++                    }
++                    .buttonStyle(.glass)
++                    .disabled(lamp.transition == 0)
++                    .help("Установить переход цвета 0 мс")
++                }
+             }
+         }
+         if let relay = lamp.function("set_relay"), !lamp.abmi {
+--- LampSettings.swift
++++ LampSettings.swift
+@@ -33,7 +33,7 @@
+                 }
+             }
+             if let monitor = lamp.monitor {
+-                StripSettings(lamp: lamp, monitor: monitor, send: send)
++                MonitorStripSettings(lamp: lamp, monitor: monitor, send: send)
+             }
+             if let layout = lamp.layout {
+                 LayoutSettings(lamp: lamp, function: layout, send: send)
+@@ -45,7 +45,7 @@
+     }
+ }
+ 
+-private struct StripSettings: View {
++private struct MonitorStripSettings: View {
+     let lamp: LampState
+     let monitor: Homenet_FunctionSpec
+     let send: (NodeCommand) -> Void

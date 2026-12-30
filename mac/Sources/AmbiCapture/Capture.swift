@@ -1,3 +1,4 @@
+import os
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -37,7 +38,13 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     private let onFrame: @Sendable ([ZoneColor], Bool) -> Void
     private let onError: @Sendable (String) -> Void
     private var geometry = (width: 0, height: 0, stride: 0)
-    private var offsets: [[Int]] = []
+    private var samples: [(id: UInt16, offsets: [Int])] = []
+    private let needsEntropy = OSAllocatedUnfairLock(initialState: false)
+    func setEntropy(_ settings: ColorSettings) {
+        needsEntropy.withLock { $0 = (settings.entropy ?? 0) > 0 }
+    }
+    private let activity = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+    var lastActivity: ContinuousClock.Instant { activity.withLock { $0 } }
     private var nextPreview = ContinuousClock.now
 
     let queue = DispatchQueue(label: "ambi.capture", qos: .userInitiated)
@@ -59,19 +66,25 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate {
               let attachments = CMSampleBufferGetSampleAttachmentsArray(
                   sample, createIfNecessary: false
               ) as? [[SCStreamFrameInfo: Any]],
-              let status = attachments.first?[.status] as? Int,
-              status == SCFrameStatus.complete.rawValue,
+              let status = attachments.first?[.status] as? Int else { return }
+        // ScreenCaptureKit reports idle frames when the desktop is static.
+        if status == SCFrameStatus.idle.rawValue {
+            activity.withLock { $0 = .now }
+            return
+        }
+        guard status == SCFrameStatus.complete.rawValue,
               let buffer = sample.imageBuffer,
               CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return }
 
         let now = ContinuousClock.now
         let updatePreview = now >= nextPreview
         guard let colors = sampleColors(buffer) else { return }
+        activity.withLock { $0 = now }
         if updatePreview { nextPreview = now + .milliseconds(200) }
         onFrame(colors, updatePreview)
     }
 
-    private func sampleColors(_ buffer: CVPixelBuffer) -> [ZoneColor]? {
+    func sampleColors(_ buffer: CVPixelBuffer) -> [ZoneColor]? {
         let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
         let stride = CVPixelBufferGetBytesPerRow(buffer)
@@ -80,11 +93,11 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate {
         let size = (width, height, stride)
         if geometry != size {
             geometry = size
-            offsets = areas.flatMap { edge in
+            samples = areas.flatMap { edge in
                 edge.areas.map { area in
                     let columns = samplePositions(start: area.rect.minX, span: area.rect.width, edge: width)
                     let rows = samplePositions(start: area.rect.minY, span: area.rect.height, edge: height)
-                    return rows.flatMap { y in columns.map { x in y * stride + x * 4 } }
+                    return (area.id, rows.flatMap { y in columns.map { x in y * stride + x * 4 } })
                 }
             }
         }
@@ -94,35 +107,24 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let base = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self)
         else { return nil }
 
-        var colors: [ZoneColor] = []
-        colors.reserveCapacity(offsets.count)
+        let entropyEnabled = needsEntropy.withLock { $0 }
         var histogram = [Int](repeating: 0, count: 8)
-        var index = 0
-        for edge in areas {
-            for area in edge.areas {
-                let samples = offsets[index]
-                index += 1
-                var r = 0, g = 0, b = 0
-                for bin in histogram.indices { histogram[bin] = 0 }
-                for offset in samples {
-                    let blue = Int(base[offset])
-                    let green = Int(base[offset + 1])
-                    let red = Int(base[offset + 2])
-                    b += blue
-                    g += green
-                    r += red
-                    // Approximate BT.709 luma, then quantize to eight brightness bins.
-                    histogram[(54 * red + 183 * green + 19 * blue) >> 13] += 1
-                }
-                let count = samples.count
-                let color = RGB(r: UInt8((r + count / 2) / count),
-                                g: UInt8((g + count / 2) / count),
-                                b: UInt8((b + count / 2) / count))
-                let entropy = BrightnessEntropy.normalized(histogram, count: count)
-                colors.append(ZoneColor(zone: area.id, reading: ZoneReading(color: color, entropy: entropy)))
+        return samples.map { id, offsets in
+            var r = 0, g = 0, b = 0
+            if entropyEnabled { for bin in histogram.indices { histogram[bin] = 0 } }
+            for offset in offsets {
+                let blue = Int(base[offset]), green = Int(base[offset + 1]), red = Int(base[offset + 2])
+                b += blue
+                g += green
+                r += red
+                if entropyEnabled { histogram[(54 * red + 183 * green + 19 * blue) >> 13] += 1 }
             }
+            let count = offsets.count
+            func mean(_ sum: Int) -> UInt8 { UInt8((sum + count / 2) / count) }
+            let color = RGB(r: mean(r), g: mean(g), b: mean(b))
+            let entropy = entropyEnabled ? BrightnessEntropy.normalized(histogram, count: count) : 0
+            return ZoneColor(zone: id, reading: ZoneReading(color: color, entropy: entropy))
         }
-        return colors
     }
 
     private func samplePositions(start: CGFloat, span: CGFloat, edge: Int) -> [Int] {

@@ -20,8 +20,13 @@ enum MonitorEdge: String, CaseIterable, Codable {
         return reversed ? "Снизу вверх ↑" : "Сверху вниз ↓"
     }
 
-    func rect(depth: Int, from: CGFloat = 0, to: CGFloat = 1) -> CGRect {
-        let inset = CGFloat(min(50, max(1, depth))) / 100
+    func rect(for settings: EdgeSettings, from start: CGFloat = 0, to end: CGFloat = 1) -> CGRect {
+        let span = settings.span
+        let length = CGFloat(span.upperBound - span.lowerBound) / 100
+        let origin = CGFloat(span.lowerBound) / 100
+        let from = origin + start * length
+        let to = origin + end * length
+        let inset = CGFloat(min(50, max(1, settings.depth))) / 100
         switch self {
         case .top: return CGRect(x: from, y: 0, width: to - from, height: inset)
         case .right: return CGRect(x: 1 - inset, y: from, width: inset, height: to - from)
@@ -40,6 +45,15 @@ struct EdgeSettings: Codable, Equatable {
     var enabled = true
     var reversed: Bool
     var depth = 8
+    var startInset: Int?
+    var endInset: Int?
+    var zoneCount: Int?
+
+    var span: ClosedRange<Int> {
+        let start = min(99, max(0, startInset ?? 0))
+        let end = 100 - min(99 - start, max(0, endInset ?? 0))
+        return start...end
+    }
 }
 
 struct StripSettings: Codable, Equatable {
@@ -84,18 +98,34 @@ struct StripSettings: Codable, Equatable {
         let start = min(zones.count, max(1, first))
         let end = min(zones.count, max(1, last ?? zones.count))
         let positions = Array(stride(from: start, through: end, by: start <= end ? 1 : -1))
-        let (size, remainder) = positions.count.quotientAndRemainder(dividingBy: active.count)
+        var counts: [EdgeID: Int] = [:]
+        var automatic: [EdgeID] = []
+        var remaining = positions.count
+        for id in active {
+            if let requested = self[id].zoneCount {
+                let count = min(remaining, max(1, requested))
+                counts[id] = count
+                remaining -= count
+            } else {
+                automatic.append(id)
+            }
+        }
+        if !automatic.isEmpty {
+            let (size, remainder) = remaining.quotientAndRemainder(dividingBy: automatic.count)
+            for (index, id) in automatic.enumerated() {
+                counts[id] = size + (index < remainder ? 1 : 0)
+            }
+        }
 
         var offset = 0
-        return active.enumerated().compactMap { index, id in
-            let count = size + (index < remainder ? 1 : 0)
-            guard count > 0 else { return nil }
+        return active.compactMap { id in
+            guard let count = counts[id], count > 0 else { return nil }
             let settings = self[id]
             let range = positions[offset..<(offset + count)]
             offset += count
             let areas = range.enumerated().map { index, position in
                 let cell = settings.reversed ? count - 1 - index : index
-                let rect = id.edge.rect(depth: settings.depth, from: CGFloat(cell) / CGFloat(count),
+                let rect = id.edge.rect(for: settings, from: CGFloat(cell) / CGFloat(count),
                                         to: CGFloat(cell + 1) / CGFloat(count))
                 return CaptureArea(id: zones[position - 1], rect: rect)
             }

@@ -10,13 +10,13 @@ struct DisplayPreview: View {
         let size = display.screen.frame.size
         let edges = display.edges
         let zones = edges.compactMap { allocations[$0] }
-        let correction = ColorCorrection(preview.settings)
+        let correction = preview.correction
         VStack(alignment: .leading, spacing: 6) {
             GeometryReader { geometry in
                 Canvas { context, bounds in
                     for id in edges {
                         let edge = settings[id]
-                        let rect = scale(id.edge.rect(depth: edge.depth), to: bounds)
+                        let rect = scale(id.edge.rect(for: edge), to: bounds)
                         let tint = edge.enabled ? Color.cyan : Color.secondary
                         context.fill(Path(rect), with: .color(tint.opacity(0.13)))
                         context.stroke(Path(rect), with: .color(tint.opacity(0.55)), lineWidth: 0.8)
@@ -25,7 +25,7 @@ struct DisplayPreview: View {
                         for (index, area) in edge.areas.enumerated() {
                             let rect = scale(area.rect, to: bounds)
                             let raw = preview.colors[area.id]
-                            let tint = raw.map { color(preview.enabled ? correction.apply($0) : .black) }
+                            let tint = raw.map { color(correction.apply($0)) }
                                 ?? Color.cyan.opacity(index.isMultiple(of: 2) ? 0.36 : 0.20)
                             let path = Path(rect)
                             context.fill(path, with: .color(tint))
@@ -123,11 +123,7 @@ struct ContentView: View {
             .buttonStyle(.borderedProminent)
             .disabled(model.busy || model.displays.isEmpty)
         }
-        .onAppear { model.refresh() }
-        .task(id: model.target) { await model.discoverReceivers() }
-        .onReceive(NotificationCenter.default.publisher(
-            for: NSApplication.didChangeScreenParametersNotification
-        )) { _ in model.displaysChanged() }
+        .onAppear { model.activate() }
         .onDisappear { model.showOutlines = false }
     }
 
@@ -152,13 +148,14 @@ struct ContentView: View {
     }
 
     private var stripControls: some View {
-        GroupBox {
+        let positions = 1...max(1, model.stripLength)
+        return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 16) {
-                    positionControl("Начало ленты", value: Binding(
+                    numberControl("Начало ленты", in: positions, value: Binding(
                         get: { model.firstPosition }, set: { model.setRange(first: $0) }
                     ))
-                    positionControl("Конец ленты", value: Binding(
+                    numberControl("Конец ленты", in: positions, value: Binding(
                         get: { model.lastPosition }, set: { model.setRange(last: $0) }
                     ))
                     Spacer()
@@ -262,11 +259,15 @@ struct ContentView: View {
         .help(help)
     }
 
-    private func positionControl(_ title: String, value: Binding<Int>) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+    private func numberControl(_ title: String, in range: ClosedRange<Int>, value: Binding<Int>) -> some View {
+        let bounded = Binding(
+            get: { value.wrappedValue },
+            set: { value.wrappedValue = min(range.upperBound, max(range.lowerBound, $0)) }
+        )
+        return VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.caption)
-            Stepper(value: value, in: 1...max(1, model.stripLength)) {
-                TextField(title, value: value, format: .number.grouping(.never))
+            Stepper(value: bounded, in: range) {
+                TextField(title, value: bounded, format: .number.grouping(.never))
                     .labelsHidden()
                     .monospacedDigit()
                     .frame(width: 56)
@@ -293,17 +294,18 @@ struct ContentView: View {
     }
 
     private func edgeControls(_ id: EdgeID) -> some View {
-        let edge = model.settings[id]
+        let binding = Binding(get: { model.settings[id] }, set: { value in model.editEdge(id, value) })
+        let edge = binding.wrappedValue
         let order = model.edgeOrder
+        let zoneCount = model.allocations[id]?.areas.count ?? 0
+        let span = edge.span
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Toggle(id.edge.title, isOn: Binding(
-                    get: { edge.enabled }, set: { enabled in model.editEdge(id) { $0.enabled = enabled } }
-                ))
+                Toggle(id.edge.title, isOn: binding.enabled)
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 Spacer()
-                let isFirst = model.firstEdge == id
+                let isFirst = order.first == id
                 Button {
                     model.moveEdge(id, to: 0)
                 } label: {
@@ -335,9 +337,7 @@ struct ContentView: View {
                     .help("Выберите, каким по счёту идёт блок среди включённых сторон")
                 }
                 Spacer(minLength: 4)
-                Picker("Направление отсчёта", selection: Binding(
-                    get: { edge.reversed }, set: { reversed in model.editEdge(id) { $0.reversed = reversed } }
-                )) {
+                Picker("Направление отсчёта", selection: binding.reversed) {
                     Text(id.edge.direction(reversed: false)).tag(false)
                     Text(id.edge.direction(reversed: true)).tag(true)
                 }
@@ -346,15 +346,52 @@ struct ContentView: View {
             .disabled(!edge.enabled)
             HStack {
                 Slider(value: Binding(
-                    get: { Double(edge.depth) }, set: { depth in model.editEdge(id) { $0.depth = Int(depth) } }
+                    get: { Double(edge.depth) }, set: { depth in binding.depth.wrappedValue = Int(depth) }
                 ), in: 1...50, step: 1) {
-                    Text("Охват")
+                    Text("Глубина захвата")
                 }
                 Text("\(edge.depth)%")
                     .monospacedDigit()
                     .frame(width: 36, alignment: .trailing)
             }
             .disabled(!edge.enabled)
+            HStack(spacing: 16) {
+                numberControl(id.edge.horizontal ? "Отступ слева, %" : "Отступ сверху, %",
+                              in: 0...(span.upperBound - 1), value: Binding(
+                    get: { span.lowerBound },
+                    set: { value in binding.startInset.wrappedValue = value == 0 ? nil : value }
+                ))
+                numberControl(id.edge.horizontal ? "Отступ справа, %" : "Отступ снизу, %",
+                              in: 0...(99 - span.lowerBound), value: Binding(
+                    get: { 100 - span.upperBound },
+                    set: { value in binding.endInset.wrappedValue = value == 0 ? nil : value }
+                ))
+            }
+            .disabled(!edge.enabled)
+
+            HStack(spacing: 16) {
+                Toggle("Авто (число зон)", isOn: Binding(
+                    get: { edge.zoneCount == nil },
+                    set: { automatic in binding.zoneCount.wrappedValue = automatic ? nil : max(1, zoneCount) }
+                ))
+                if let requested = edge.zoneCount {
+                    let capacity = abs(model.lastPosition - model.firstPosition) + 1
+                    numberControl("Число зон", in: 1...max(capacity, requested), value: Binding(
+                        get: { requested },
+                        set: { value in binding.zoneCount.wrappedValue = value }
+                    ))
+                } else {
+                    Text("Зон: \(zoneCount)")
+                        .monospacedDigit()
+                }
+            }
+            .disabled(!edge.enabled || model.stripLength == 0)
+            if edge.enabled, let requested = edge.zoneCount, zoneCount < requested {
+                Label("Выделено \(zoneCount) из \(requested) зон. Проверьте диапазон ленты и размеры блоков.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -372,7 +409,7 @@ struct ContentView: View {
                         }
                     }
                 } else if model.pendingSettings {
-                    Label("Изменения применятся в течение 3 секунд", systemImage: "clock")
+                    Label("Сохранение в течение 3 секунд", systemImage: "clock")
                 } else {
                     ProgressView().controlSize(.small)
                     Text("Обновление захвата…")
